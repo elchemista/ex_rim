@@ -1,0 +1,7 @@
+/_build/
+/deps/
+/doc/
+/cover/
+/tmp/
+/ex_rim-*.tar
+/erl_crash.dump
