@@ -41,8 +41,8 @@ defmodule ExRIM.Store.ETS do
   `read_concurrency: true` for sustained concurrent reads. The default suits
   workloads that alternate reads and writes.
 
-  The table uses ETS compression by default. Set `compressed: false` to
-  use the uncompressed representation.
+  The default uses uncompressed storage for the small relationship slots.
+  Set `compressed: true` to opt into ETS compression.
 
   Set `:max_keys` to a nonnegative integer for the table's capacity, or to
   `:infinity` to allow first inserts directly from callers without a limit.
@@ -54,7 +54,7 @@ defmodule ExRIM.Store.ETS do
       Keyword.validate!(opts, [
         :name,
         read_concurrency: false,
-        compressed: true,
+        compressed: false,
         max_keys: @default_max_keys
       ])
 

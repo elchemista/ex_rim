@@ -34,16 +34,18 @@ defmodule ExRIM.ETSStoreTest do
     %{owner: owner, table: table, runtime: ExRIM.new(store: {ETS, table: table})}
   end
 
-  test "uses compressed ETS by default and supports an uncompressed table", %{table: table} do
-    assert :ets.info(table, :compressed) == true
+  test "uses uncompressed ETS by default and supports a compressed table", %{table: table} do
+    assert :ets.info(table, :compressed) == false
 
-    owner = start_supervised!({ETS, compressed: false}, id: :uncompressed_ets_owner)
-    assert {:ok, uncompressed} = ETS.table(owner)
-    assert :ets.info(uncompressed, :compressed) == false
+    owner = start_supervised!({ETS, compressed: true}, id: :compressed_ets_owner)
+    assert {:ok, compressed} = ETS.table(owner)
+    assert :ets.info(compressed, :compressed) == true
 
-    runtime = ExRIM.new(store: {ETS, table: uncompressed})
+    runtime = ExRIM.new(store: {ETS, table: compressed})
     assert {:ok, %Slot{phase: :pending, revision: 1}} = ExRIM.propose(runtime, @key, 1)
     assert {:ok, %Slot{phase: :active, revision: 2}} = ExRIM.confirm(runtime, @key, 1)
+    assert {:ok, %Slot{phase: :idle, revision: 3}} = ExRIM.close(runtime, @key, 1)
+    assert {:error, :stale_episode} = ExRIM.confirm(runtime, @key, 1)
   end
 
   test "concurrent lifecycles on independent keys retain their own generations", %{
