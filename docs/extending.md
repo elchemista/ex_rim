@@ -1,6 +1,6 @@
 # Extend ExRIM
 
-ExRIM provides three extension points. An address implementation gives a service type a stable key. A protocol implementation decides whether the service accepts a command. A store implements atomic persistence. Services can share a store by using separate key namespaces.
+ExRIM provides separate extension points for addressing, admission, execution, persistence, and delivery. An address implementation gives a service type a stable key. A protocol implementation decides whether the service accepts a command. A store implements atomic persistence. Services can share a store by using separate key namespaces. [Execution strategies](strategies.md) · [Post-commit effects](effects.md)
 
 ## Define a relationship address
 

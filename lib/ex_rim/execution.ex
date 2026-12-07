@@ -15,9 +15,9 @@ defmodule ExRIM.Execution do
   @type t :: %__MODULE__{runtime: ExRIM.t(), command: Command.t(), context: term()}
   @type result :: {:ok, Slot.t()} | {:error, term()}
 
-  @doc "Runs the original command through the model, admission policy, and store."
+  @doc "Commits the original command so the API caller can handle its confirmed result."
   @spec run(t()) :: result()
   def run(%__MODULE__{runtime: runtime, command: command, context: context}) do
-    ExRIM.execute_direct(runtime, command, context)
+    ExRIM.commit(runtime, command, context)
   end
 end

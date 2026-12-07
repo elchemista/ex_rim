@@ -7,7 +7,19 @@ defmodule ExRIM do
   and evaluates the original command again, subject to a bounded retry budget.
   """
 
-  alias ExRIM.{Address, Command, Execution, Protocol, Slot, Strategy, Transition}
+  alias ExRIM.{
+    Address,
+    Command,
+    Effects,
+    Execution,
+    FailureHandler,
+    Protocol,
+    Publisher,
+    Slot,
+    Strategy,
+    Transition
+  }
+
   alias ExRIM.Protocol.Open
   alias ExRIM.Strategy.Direct
 
@@ -16,6 +28,8 @@ defmodule ExRIM do
   defstruct [
     :store,
     :protocol_impl,
+    :publisher,
+    :failure_handler,
     protocol: %Open{},
     strategy: %Direct{},
     max_retries: @default_max_retries
@@ -25,9 +39,13 @@ defmodule ExRIM do
             store: {module(), keyword()},
             protocol: Protocol.t(),
             protocol_impl: module(),
+            publisher: Publisher.configuration(),
+            failure_handler: FailureHandler.configuration(),
             strategy: Strategy.t(),
             max_retries: non_neg_integer()
           }
+
+  @type result :: FailureHandler.result()
 
   @doc """
   Creates a runtime handle for an already configured store.
@@ -36,6 +54,10 @@ defmodule ExRIM do
   Pass a service policy as `:protocol` to apply its admission rules.
   The default is `%ExRIM.Protocol.Open{}`. Pass an execution strategy as
   `:strategy`. The default is `%ExRIM.Strategy.Direct{}`.
+
+  Configure `:publisher` with `{module, options}` to publish committed events.
+  Configure `:failure_handler` with `{module, options}` to handle command and
+  delivery failures.
 
   The optional `:max_retries` counts retries after the first commit attempt
   and defaults to 8. Invalid configuration raises `ArgumentError`.
@@ -49,12 +71,16 @@ defmodule ExRIM do
         :store,
         protocol: %Open{},
         strategy: %Direct{},
+        publisher: nil,
+        failure_handler: nil,
         max_retries: @default_max_retries
       ])
 
     store = Keyword.get(options, :store)
     protocol = Keyword.fetch!(options, :protocol)
     strategy = Keyword.fetch!(options, :strategy)
+    publisher = validate_publisher!(Keyword.fetch!(options, :publisher))
+    failure_handler = FailureHandler.validate!(Keyword.fetch!(options, :failure_handler))
     retries = Keyword.fetch!(options, :max_retries)
 
     validate_store!(store)
@@ -78,6 +104,8 @@ defmodule ExRIM do
       protocol: protocol,
       protocol_impl: protocol_impl,
       strategy: strategy,
+      publisher: publisher,
+      failure_handler: failure_handler,
       max_retries: retries
     }
   end
@@ -115,16 +143,32 @@ defmodule ExRIM do
   errors are returned directly. A successful command returns the slot at its
   commit revision. A revision conflict can trigger another attempt inside the
   executor.
-  """
-  @spec execute(t(), Command.t()) :: Execution.result()
-  @spec execute(t(), Command.t(), term()) :: Execution.result()
-  def execute(runtime, command, context \\ nil)
 
-  def execute(%__MODULE__{strategy: %Direct{}} = runtime, command, context) do
-    execute_direct(runtime, command, context)
+  Pass `on_commit: function` to receive an event after the commit is confirmed.
+  The runtime publishes the same event when a publisher is configured.
+  Pass `publish: false` to suppress publication for this command. A delivery
+  failure returns `{:committed, slot, failures}` by default.
+  """
+  @spec execute(t(), Command.t()) :: result()
+  @spec execute(t(), Command.t(), term()) :: result()
+  @spec execute(t(), Command.t(), term(), Effects.options()) :: result()
+  def execute(runtime, command, context \\ nil, options \\ [])
+
+  def execute(%__MODULE__{publisher: nil, failure_handler: nil} = runtime, command, context, []) do
+    dispatch_command(runtime, command, context)
   end
 
-  def execute(%__MODULE__{strategy: strategy} = runtime, command, context) do
+  def execute(%__MODULE__{} = runtime, command, context, options) do
+    with {:ok, effects} <- prepare_effects(runtime, options) do
+      finish_execution(runtime, command, effects, dispatch_command(runtime, command, context))
+    end
+  end
+
+  defp dispatch_command(%__MODULE__{strategy: %Direct{}} = runtime, command, context) do
+    commit(runtime, command, context)
+  end
+
+  defp dispatch_command(%__MODULE__{strategy: strategy} = runtime, command, context) do
     if Command.valid?(command) do
       request = %Execution{runtime: runtime, command: command, context: context}
       dispatch_result(Strategy.dispatch(strategy, request))
@@ -133,15 +177,61 @@ defmodule ExRIM do
     end
   end
 
-  @doc "Runs a command in the caller using the configured admission policy and store."
-  @spec execute_direct(t(), Command.t(), term()) :: Execution.result()
-  def execute_direct(%__MODULE__{max_retries: retries} = runtime, command, context) do
+  @doc "Runs a command and its configured effects in the caller using the admission policy and store."
+  @spec execute_direct(t(), Command.t(), term()) :: result()
+  @spec execute_direct(t(), Command.t(), term(), Effects.options()) :: result()
+  def execute_direct(runtime, command, context, options \\ [])
+
+  def execute_direct(
+        %__MODULE__{publisher: nil, failure_handler: nil} = runtime,
+        command,
+        context,
+        []
+      ) do
+    commit(runtime, command, context)
+  end
+
+  def execute_direct(%__MODULE__{} = runtime, command, context, options) do
+    with {:ok, effects} <- prepare_effects(runtime, options) do
+      finish_execution(runtime, command, effects, commit(runtime, command, context))
+    end
+  end
+
+  @doc false
+  @spec commit(t(), Command.t(), term()) :: Execution.result()
+  def commit(%__MODULE__{max_retries: retries} = runtime, command, context) do
     if Command.valid?(command) do
       attempt(runtime, command, context, retries)
     else
       {:error, :invalid_command}
     end
   end
+
+  @doc false
+  @spec prepare_effects(t(), Effects.options()) ::
+          {:ok, Effects.config()} | {:error, :invalid_effect_options | :publisher_not_configured}
+  def prepare_effects(%__MODULE__{publisher: publisher}, options) do
+    Effects.prepare(publisher, options)
+  end
+
+  @doc false
+  @spec finish_execution(t(), term(), Effects.config(), Execution.result()) :: result()
+  def finish_execution(
+        %__MODULE__{failure_handler: handler},
+        %Command{} = command,
+        effects,
+        result
+      ) do
+    delivery_result =
+      case result do
+        {:ok, slot} -> Effects.complete(effects, command, slot)
+        {:error, _reason} = error -> error
+      end
+
+    FailureHandler.resolve(handler, command, delivery_result)
+  end
+
+  def finish_execution(%__MODULE__{}, _command, _effects, {:error, _reason} = error), do: error
 
   defp dispatch_result({:ok, %Slot{revision: revision} = slot}) when revision > 0 do
     if Slot.valid?(slot) do
@@ -155,30 +245,33 @@ defmodule ExRIM do
   defp dispatch_result(_invalid), do: {:error, {:commit_unknown, :invalid_strategy_response}}
 
   @doc "Proposes the given episode at the address of an idle relationship."
-  @spec propose(t(), Address.t(), pos_integer()) :: Execution.result()
-  @spec propose(t(), Address.t(), pos_integer(), term()) :: Execution.result()
-  def propose(runtime, address, episode, context \\ nil) do
-    execute_address(runtime, :propose, address, episode, context)
+  @spec propose(t(), Address.t(), pos_integer()) :: result()
+  @spec propose(t(), Address.t(), pos_integer(), term()) :: result()
+  @spec propose(t(), Address.t(), pos_integer(), term(), Effects.options()) :: result()
+  def propose(runtime, address, episode, context \\ nil, options \\ []) do
+    execute_address(runtime, :propose, address, episode, context, options)
   end
 
   @doc "Confirms the specified pending episode."
-  @spec confirm(t(), Address.t(), pos_integer()) :: Execution.result()
-  @spec confirm(t(), Address.t(), pos_integer(), term()) :: Execution.result()
-  def confirm(runtime, address, episode, context \\ nil) do
-    execute_address(runtime, :confirm, address, episode, context)
+  @spec confirm(t(), Address.t(), pos_integer()) :: result()
+  @spec confirm(t(), Address.t(), pos_integer(), term()) :: result()
+  @spec confirm(t(), Address.t(), pos_integer(), term(), Effects.options()) :: result()
+  def confirm(runtime, address, episode, context \\ nil, options \\ []) do
+    execute_address(runtime, :confirm, address, episode, context, options)
   end
 
   @doc "Closes the specified pending or active episode."
-  @spec close(t(), Address.t(), pos_integer()) :: Execution.result()
-  @spec close(t(), Address.t(), pos_integer(), term()) :: Execution.result()
-  def close(runtime, address, episode, context \\ nil) do
-    execute_address(runtime, :close, address, episode, context)
+  @spec close(t(), Address.t(), pos_integer()) :: result()
+  @spec close(t(), Address.t(), pos_integer(), term()) :: result()
+  @spec close(t(), Address.t(), pos_integer(), term(), Effects.options()) :: result()
+  def close(runtime, address, episode, context \\ nil, options \\ []) do
+    execute_address(runtime, :close, address, episode, context, options)
   end
 
-  defp execute_address(runtime, action, address, episode, context) do
+  defp execute_address(runtime, action, address, episode, context, options) do
     case resolve_key(address) do
       {:ok, key} ->
-        execute(runtime, %Command{action: action, key: key, episode: episode}, context)
+        execute(runtime, %Command{action: action, key: key, episode: episode}, context, options)
 
       {:error, :invalid_key} ->
         {:error, :invalid_command}
@@ -195,6 +288,20 @@ defmodule ExRIM do
 
   defp validate_store!(_store),
     do: raise(ArgumentError, "expected :store to be {store_module, keyword_options}")
+
+  defp validate_publisher!(nil), do: nil
+
+  defp validate_publisher!({adapter, options} = publisher) when is_atom(adapter) do
+    if Keyword.keyword?(options) and Code.ensure_loaded?(adapter) and
+         function_exported?(adapter, :publish, 2) do
+      publisher
+    else
+      raise ArgumentError, "expected :publisher to be {publisher_module, keyword_options}"
+    end
+  end
+
+  defp validate_publisher!(_publisher),
+    do: raise(ArgumentError, "expected :publisher to be {publisher_module, keyword_options}")
 
   defp load(adapter, key, options) do
     case adapter.load(key, options) do

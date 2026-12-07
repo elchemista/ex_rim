@@ -1,35 +1,127 @@
 # ExRIM
 
-ExRIM is an Elixir implementation of the Relational Interaction Model. It manages episodes at stable relationship keys. A command addresses one specific episode, so a delayed confirmation or closure cannot affect a later episode at the same key.
+[![CI](https://github.com/elchemista/ex_rim/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/elchemista/ex_rim/actions/workflows/ci.yml)
+[![Version 0.1.0](https://img.shields.io/badge/version-0.1.0-blue)](CHANGELOG.md)
+[![Elixir 1.19 and later](https://img.shields.io/badge/Elixir-1.19%2B-4B275F)](https://elixir-lang.org/)
+[![Erlang/OTP 26 and later](https://img.shields.io/badge/OTP-26%2B-A90533)](https://www.erlang.org/)
+[![License Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
+[![Lean 4 model](https://img.shields.io/badge/Lean%204-RIM%20model-2340a6)](https://github.com/elchemista/rim)
 
-Version 0.1.0 provides a pure transition function, configurable execution strategies, stores for volatile and durable state, and Elixir protocols for service rules and relationship addresses. The core has zero external dependencies. PostgreSQL integration uses a driver supplied by the host. The package requires Elixir 1.19 or later on a compatible Erlang/OTP release of at least 26.
+ExRIM is an Elixir library for managing relationships that can be **proposed, confirmed, and closed**. Use it for friendship requests, invitations, membership approvals, and similar workflows.
 
-## Get started
+Suppose Alice withdraws her friendship request and sends Bob another one. If Bob accepts the first request late, the second should stay pending. ExRIM gives the relationship a stable key and each request its own generation. Every confirmation and closure names the generation it applies to.
 
-Run `iex -S mix` from the checkout.
+Your application supplies the admission rules and chooses where to store the state. ExRIM checks the transition and commits it atomically at the relationship key. After commit, your code can update a read model, publish an event, or do both.
+
+ExRIM implements the Relational Interaction Model as a pure transition function and a configurable runtime. The core has zero external dependencies. PostgreSQL and Phoenix PubSub integrations use dependencies supplied by the host. The package requires Elixir 1.19 or later on a compatible Erlang/OTP release of at least 26. [RIM specification and proofs in Lean 4](https://github.com/elchemista/rim)
+
+## Run a complete example
+
+Save this block as `friendship.exs` and run `elixir friendship.exs` from the checkout root. The script starts ETS and Phoenix PubSub, confirms the current request, updates an application projection with an anonymous function, and receives the committed event.
 
 ```elixir
-{:ok, store} = ExRIM.Store.ETS.start_link()
-{:ok, table} = ExRIM.Store.ETS.table(store)
-rim = ExRIM.new(store: {ExRIM.Store.ETS, table: table})
-key = "example:relationship"
+Mix.install([
+  {:ex_rim, path: File.cwd!()},
+  {:phoenix_pubsub, "~> 2.2"}
+])
 
-{:ok, %{phase: :pending, generation: 1}} = ExRIM.propose(rim, key, 1)
-{:ok, %{phase: :idle, generation: 1}} = ExRIM.close(rim, key, 1)
-{:ok, %{phase: :pending, generation: 2}} = ExRIM.propose(rim, key, 2)
+defmodule Example.FailureHandler do
+  @moduledoc "Reports relationship failures while preserving the original result."
+
+  @behaviour ExRIM.FailureHandler
+
+  @doc "Prints the stage at which a command or effect failed."
+  @spec handle_failure(ExRIM.Failure.t(), keyword()) :: :propagate
+  @impl ExRIM.FailureHandler
+  def handle_failure(failure, _options) do
+    IO.puts("Failure stage: #{failure.stage}")
+    :propagate
+  end
+end
+
+{:ok, _supervisor} =
+  Supervisor.start_link(
+    [
+      {Phoenix.PubSub, name: Example.PubSub},
+      {ExRIM.Store.ETS, name: Example.RelationshipStore}
+    ],
+    strategy: :one_for_one
+  )
+
+{:ok, table} = ExRIM.Store.ETS.table(Example.RelationshipStore)
+{:ok, projection} = Agent.start_link(fn -> %{} end)
+topic = "relationships:friendship"
+:ok = Phoenix.PubSub.subscribe(Example.PubSub, topic)
+
+rim =
+  ExRIM.new(
+    store: {ExRIM.Store.ETS, table: table},
+    publisher: {ExRIM.Publisher.PhoenixPubSub, server: Example.PubSub, topic: topic},
+    failure_handler: {Example.FailureHandler, []}
+  )
+
+key = "friendship/1-2"
+participants = {1, 2}
+
+{:ok, _} = ExRIM.propose(rim, key, 1, nil, publish: false)
+{:ok, _} = ExRIM.close(rim, key, 1, nil, publish: false)
+{:ok, _} = ExRIM.propose(rim, key, 2, nil, publish: false)
 
 {:error, :stale_episode} = ExRIM.confirm(rim, key, 1)
 {:ok, %{phase: :pending, generation: 2}} = ExRIM.fetch(rim, key)
-{:ok, %{phase: :active, generation: 2}} = ExRIM.confirm(rim, key, 2)
+
+{:ok, %{phase: :active, generation: 2} = slot} =
+  ExRIM.confirm(rim, key, 2, %{actor: 2},
+    on_commit: fn event ->
+      row = %{participants: participants, episode: event.episode}
+      Agent.update(projection, &Map.put(&1, event.key, row))
+    end
+  )
+
+%{participants: ^participants, episode: 2} =
+  Agent.get(projection, &Map.fetch!(&1, key))
+
+receive do
+  {:ex_rim, %{action: :confirm, key: ^key, slot: ^slot}} ->
+    IO.puts("Friendship confirmed and published at revision #{slot.revision}")
+after
+  1_000 -> raise "Timed out waiting for the confirmation event"
+end
 ```
 
+The fourth argument is the caller context. This demo uses open admission. A friendship service can supply a policy that checks which participant may confirm. The final options work with `propose`, `confirm`, and `close`. The `fn` receives the committed event and captures the participants from the application. [Service admission policies](docs/extending.md)
+
 In an application, supervise the store once and share the runtime handle with the callers. ETS reads and updates to existing keys run in the calling process. ETS admits up to 100,000 distinct keys by default. Configure `:max_keys` for the working set of the service and use a durable adapter when keys or their replay history must outlive the table. [Storage guide](docs/storage.md)
+
+## Choose what happens after commit
+
+| What the service needs | Configuration |
+| --- | --- |
+| Commit a transition on its own | Configure only the store and call `ExRIM.confirm/3`. |
+| Run an anonymous function | Pass `on_commit: fn event -> ... end` on the command. |
+| Publish committed events | Configure `:publisher` when creating the runtime. |
+| Run both | Configure the publisher and pass `:on_commit` on the command. |
+| Suppress a single broadcast | Pass `publish: false` on that command. |
+
+To see the short form, append this to the script. It uses a runtime with only a store.
+
+```elixir
+plain_rim = ExRIM.new(store: {ExRIM.Store.ETS, table: table})
+plain_key = "friendship/3-4"
+
+{:ok, _pending} = ExRIM.propose(plain_rim, plain_key, 1)
+{:ok, %{phase: :active}} = ExRIM.confirm(plain_rim, plain_key, 1)
+```
+
+Calling `ExRIM.confirm/3` on a runtime with a publisher also broadcasts the event. The anonymous function is optional in either case.
+
+Subscribers receive `{:ex_rim, event}`. If a callback or publisher fails after storage succeeds, the default result is `{:committed, slot, failures}`. Configure a failure handler to decide how your service reports or handles that outcome. [Runnable examples and failure handling](docs/effects.md)
 
 ## Integrate with OTP
 
 Call the runtime directly from your own `GenServer` or tasks, or configure an execution strategy per service. Use one worker per active key for dedicated mailboxes or a fixed partition pool for a bounded worker count. Implement `ExRIM.Strategy` to plug in an application executor. [Choose or implement a strategy](docs/strategies.md)
 
-You can also activate an actor explicitly through its pool.
+To activate an actor through its pool, append these lines to the example script.
 
 ```elixir
 {:ok, _pool} =
@@ -65,6 +157,6 @@ mix credo --strict
 mix dialyzer
 ```
 
-With the Lean specification checked out next to this repository and its toolchain available through Lake, run `mix run conformance/check.exs ../rim`. The comparison checks all 12 commands in each of the 49 state combinations of the two-key, two-episode reference model. For each of the 588 transitions, it compares command acceptance and the resulting phase and generation of both keys. The Elixir tests cover the storage and concurrency boundaries.
+With the Lean specification checked out next to this repository and its toolchain available through Lake, run `mix run conformance/check.exs ../rim`. The comparison checks all 12 commands in each of the 49 state combinations of the two-key, two-episode reference model. For each of the 588 transitions, it compares command acceptance and the resulting phase and generation of both keys. The Elixir tests cover the storage and concurrency boundaries. [Lean reference repository](https://github.com/elchemista/rim)
 
 [Storage guide](docs/storage.md) · [Benchmarking and profiling](docs/performance.md) · [Changelog](CHANGELOG.md) · [Apache 2.0 license](LICENSE)

@@ -95,7 +95,7 @@ defmodule ExRIM.PartitionPool.Worker do
 
   @impl GenServer
   def handle_call({:execute, runtime, command, context}, _from, runtime) do
-    {:reply, ExRIM.execute_direct(runtime, command, context), runtime}
+    {:reply, ExRIM.commit(runtime, command, context), runtime}
   end
 
   def handle_call({:execute, _requested_runtime, _command, _context}, _from, runtime) do
