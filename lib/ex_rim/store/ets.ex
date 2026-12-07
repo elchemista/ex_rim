@@ -2,8 +2,9 @@ defmodule ExRIM.Store.ETS do
   @moduledoc """
   A supervised in-memory store with direct ETS operations from local callers.
 
-  The owner process keeps the table alive. Fetch its table identifier once with
-  `table/1` and pass it to the runtime as `store: {ExRIM.Store.ETS, table: table}`.
+  The owner process keeps the table alive. Use `store: {:ets, owner}` with
+  `ExRIM.new/1` or pass the identifier from `table/1` as
+  `store: {ExRIM.Store.ETS, table: table}`.
   Reads and updates to existing slots run in the calling process. By default,
   the owner admits up to 100,000 distinct keys and serializes first inserts to
   enforce that limit. Closed slots count toward the limit because they preserve

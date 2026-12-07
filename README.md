@@ -48,17 +48,17 @@ end
     strategy: :one_for_one
   )
 
-{:ok, table} = ExRIM.Store.ETS.table(Example.RelationshipStore)
-{:ok, projection} = Agent.start_link(fn -> %{} end)
 topic = "relationships:friendship"
-:ok = Phoenix.PubSub.subscribe(Example.PubSub, topic)
 
 rim =
   ExRIM.new(
-    store: {ExRIM.Store.ETS, table: table},
-    publisher: {ExRIM.Publisher.PhoenixPubSub, server: Example.PubSub, topic: topic},
-    failure_handler: {Example.FailureHandler, []}
+    store: {:ets, Example.RelationshipStore},
+    pubsub: {Example.PubSub, topic},
+    failure_handler: Example.FailureHandler
   )
+
+:ok = Phoenix.PubSub.subscribe(Example.PubSub, topic)
+{:ok, projection} = Agent.start_link(fn -> %{} end)
 
 key = "friendship/1-2"
 participants = {1, 2}
@@ -89,6 +89,8 @@ after
 end
 ```
 
+`ExRIM.new/1` resolves the running ETS owner to its table once and configures the Phoenix publisher from the server and topic. The application supervises both children, subscribes from the receiver, and owns its projection. You can also configure each adapter explicitly. [Configure adapters explicitly](docs/effects.md#configure-adapters-explicitly)
+
 The fourth argument is the caller context. This demo uses open admission. A friendship service can supply a policy that checks which participant may confirm. The final options work with `propose`, `confirm`, and `close`. The `fn` receives the committed event and captures the participants from the application. [Service admission policies](docs/extending.md)
 
 In an application, supervise the store once and share the runtime handle with the callers. ETS reads and updates to existing keys run in the calling process. ETS admits up to 100,000 distinct keys by default. Configure `:max_keys` for the working set of the service and use a durable adapter when keys or their replay history must outlive the table. [Storage guide](docs/storage.md)
@@ -99,14 +101,14 @@ In an application, supervise the store once and share the runtime handle with th
 | --- | --- |
 | Commit a transition on its own | Configure only the store and call `ExRIM.confirm/3`. |
 | Run an anonymous function | Pass `on_commit: fn event -> ... end` on the command. |
-| Publish committed events | Configure `:publisher` when creating the runtime. |
-| Run both | Configure the publisher and pass `:on_commit` on the command. |
+| Publish committed events | Configure `:pubsub` for Phoenix PubSub or `:publisher` for a custom adapter. |
+| Run both | Configure event publication and pass `:on_commit` on the command. |
 | Suppress a single broadcast | Pass `publish: false` on that command. |
 
 To see the short form, append this to the script. It uses a runtime with only a store.
 
 ```elixir
-plain_rim = ExRIM.new(store: {ExRIM.Store.ETS, table: table})
+plain_rim = ExRIM.new(store: {:ets, Example.RelationshipStore})
 plain_key = "friendship/3-4"
 
 {:ok, _pending} = ExRIM.propose(plain_rim, plain_key, 1)

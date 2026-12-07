@@ -11,12 +11,13 @@ An `ExRIM` handle pairs a store module with options. The application starts and 
 
 ## Concurrent in-memory store
 
-Supervise `{ExRIM.Store.ETS, name: MyApp.RelationshipStore, max_keys: 20_000}`. Once the owner has started, retrieve its table and share the runtime among workers.
+Supervise `{ExRIM.Store.ETS, name: MyApp.RelationshipStore, max_keys: 20_000}`. Once the owner has started, construct a runtime and share it among workers. `ExRIM.new/1` resolves the owner to its table once.
 
 ```elixir
-{:ok, table} = ExRIM.Store.ETS.table(MyApp.RelationshipStore)
-runtime = ExRIM.new(store: {ExRIM.Store.ETS, table: table})
+runtime = ExRIM.new(store: {:ets, MyApp.RelationshipStore})
 ```
+
+For explicit control of the lookup result, use `ExRIM.Store.ETS.table/1` and pass the table as `store: {ExRIM.Store.ETS, table: table}`.
 
 The owner manages the table lifetime. Reads and replacements of existing slots execute in the caller, including when the owner mailbox is busy. Replacements match one key and one revision and use `:ets.select_replace/2`. In bounded mode, the owner serializes the first write for each new key to enforce the exact capacity. Set `max_keys: :infinity` to opt into direct first inserts as well. For a read-heavy workload, measure the effect of starting the owner with `read_concurrency: true`. [ETS concurrency and atomic replacement](https://www.erlang.org/doc/apps/stdlib/ets.html#select_replace/2)
 

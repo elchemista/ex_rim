@@ -2,7 +2,8 @@ defmodule ExRIM.FailureHandler do
   @moduledoc """
   Application policy for reporting command failures and recovering effects.
 
-  Configure a runtime with `failure_handler: {MyHandler, options}`. The handler
+  Configure a runtime with `failure_handler: MyHandler` or
+  `failure_handler: {MyHandler, options}`. The handler
   receives the failed command and its stage. Post-commit failures also carry
   the committed event, which the handler can use to recover individual effects.
 
@@ -33,18 +34,22 @@ defmodule ExRIM.FailureHandler do
   @doc "Validates a runtime's optional failure handler configuration."
   @spec validate!(term()) :: configuration()
   def validate!(nil), do: nil
+  def validate!(handler) when is_atom(handler), do: validate!({handler, []})
 
   def validate!({handler, options} = configuration) when is_atom(handler) do
     unless Keyword.keyword?(options) and Code.ensure_loaded?(handler) and
              function_exported?(handler, :handle_failure, 2) do
-      raise ArgumentError, "expected :failure_handler to be {handler_module, keyword_options}"
+      invalid_configuration!()
     end
 
     configuration
   end
 
-  def validate!(_other) do
-    raise ArgumentError, "expected :failure_handler to be {handler_module, keyword_options}"
+  def validate!(_other), do: invalid_configuration!()
+
+  defp invalid_configuration! do
+    raise ArgumentError,
+          "expected :failure_handler to be a handler module or {handler_module, keyword_options}"
   end
 
   @doc """

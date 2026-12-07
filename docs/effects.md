@@ -16,11 +16,13 @@ Run this example in a host application that includes `:phoenix_pubsub`. Start th
     strategy: :one_for_one
   )
 
-{:ok, table} = ExRIM.Store.ETS.table(MyApp.RelationshipStore)
-store = {ExRIM.Store.ETS, table: table}
 topic = "relationships:friendship"
-publisher = {ExRIM.Publisher.PhoenixPubSub, server: MyApp.PubSub, topic: topic}
-runtime = ExRIM.new(store: store, publisher: publisher)
+
+runtime =
+  ExRIM.new(
+    store: {:ets, MyApp.RelationshipStore},
+    pubsub: {MyApp.PubSub, topic}
+  )
 
 :ok = Phoenix.PubSub.subscribe(MyApp.PubSub, topic)
 ```
@@ -74,7 +76,7 @@ after
 end
 ```
 
-Omit `:publisher` when creating a runtime that only uses callbacks. With no caller context, pass `nil` in the context position. The actor command helpers accept the same final options argument. To connect another event system, implement `ExRIM.Publisher.publish/2`.
+Leave the publisher unset when callbacks handle all delivery. With no caller context, pass `nil` in the context position. The actor command helpers accept the same final options argument. To connect another event system, implement `ExRIM.Publisher.publish/2`.
 
 In an Ecto application, the callback can capture both user IDs and return the result of `Repo.insert/2` directly. This example assumes a pending friendship and a unique constraint on `(relationship_key, episode)`. A retry of the same projection then succeeds without inserting a second row.
 
@@ -145,16 +147,32 @@ end
 
 runtime =
   ExRIM.new(
-    store: store,
-    publisher: publisher,
+    store: {:ets, MyApp.RelationshipStore},
+    pubsub: {MyApp.PubSub, topic},
     failure_handler: {MyApp.RelationshipFailures, enqueue: &MyApp.Recovery.enqueue/2}
   )
 ```
 
-`MyApp.Recovery.enqueue/2` belongs to the host application. Returning `:handled` acknowledges delivery failures only after a confirmed commit. Returning `{:propagate, reason}` can translate a command error or add a reason to a delivery failure. An uncertain commit retains its uncertainty marker.
+`MyApp.Recovery.enqueue/2` belongs to the host application. A handler configured by module name receives an empty option list. Returning `:handled` acknowledges delivery failures only after a confirmed commit. Returning `{:propagate, reason}` can translate a command error or add a reason to a delivery failure. An uncertain commit retains its uncertainty marker.
 
 The callback, publisher, and failure handler run in the API caller. A store conflict can retry the transition before commit. This retry runs neither effect. Delivery errors can require retrying the affected effect using the event, once its outcome has been reconciled.
 
 Delivery is best-effort after the acknowledged commit. The caller can stop between storage and delivery. A service that requires recovery across that gap can enqueue a durable event inside the store's atomic write and use a separate delivery worker.
+
+## Configure adapters explicitly
+
+Pass the store and publisher modules with their options when you need direct control over each adapter. This example uses the same supervised processes as the setup above.
+
+```elixir
+{:ok, table} = ExRIM.Store.ETS.table(MyApp.RelationshipStore)
+
+runtime =
+  ExRIM.new(
+    store: {ExRIM.Store.ETS, table: table},
+    publisher: {ExRIM.Publisher.PhoenixPubSub, server: MyApp.PubSub, topic: topic}
+  )
+```
+
+Choose either `pubsub: {server, topic}` or `publisher: {module, options}` for a runtime. Setting both to non-`nil` values raises `ArgumentError`. The ETS owner must be running when you request its table, either through `ExRIM.Store.ETS.table/1` or through `store: {:ets, owner}`.
 
 [Store contract](storage.md) · [Service admission policies](extending.md)

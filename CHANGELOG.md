@@ -10,6 +10,7 @@
 - Plug in execution strategies and choose direct, per-key actor, or fixed partition execution.
 - Add a PostgreSQL compare-and-swap store and consistent local DETS checkpoints.
 - Add per-command post-commit callbacks, Phoenix PubSub publication, and configurable failure handling for all stores.
+- Configure an existing ETS owner, Phoenix PubSub topic, and failure handler with shorthand runtime options.
 - Extend relationship addresses and service admission rules with Elixir protocols.
 - Check the transitions against the finite Lean reference model.
 - Check API documentation and typespec coverage, run Credo and Dialyzer, and measure latency, allocations, reductions, and retained ETS memory.

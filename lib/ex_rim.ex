@@ -21,6 +21,8 @@ defmodule ExRIM do
   }
 
   alias ExRIM.Protocol.Open
+  alias ExRIM.Publisher.PhoenixPubSub
+  alias ExRIM.Store.ETS
   alias ExRIM.Strategy.Direct
 
   @default_max_retries 8
@@ -48,16 +50,23 @@ defmodule ExRIM do
   @type result :: FailureHandler.result()
 
   @doc """
-  Creates a runtime handle for an already configured store.
+  Creates a runtime handle for an existing store.
 
   Pass the store module and its options as `store: {module, options}`.
+  Use `store: {:ets, owner}` to bind to a running local ETS store by its
+  registered name or PID. The runtime keeps the table identifier for that
+  table lifetime.
+
   Pass a service policy as `:protocol` to apply its admission rules.
   The default is `%ExRIM.Protocol.Open{}`. Pass an execution strategy as
   `:strategy`. The default is `%ExRIM.Strategy.Direct{}`.
 
-  Configure `:publisher` with `{module, options}` to publish committed events.
-  Configure `:failure_handler` with `{module, options}` to handle command and
-  delivery failures.
+  Use `pubsub: {server, topic}` to publish committed events through an
+  existing Phoenix PubSub instance. Use `publisher: {module, options}`
+  for explicit publisher settings. Choose one publisher option.
+
+  Configure `:failure_handler` with a module or `{module, options}` to
+  handle command and delivery failures. A module alone receives `[]`.
 
   The optional `:max_retries` counts retries after the first commit attempt
   and defaults to 8. Invalid configuration raises `ArgumentError`.
@@ -72,6 +81,7 @@ defmodule ExRIM do
         protocol: %Open{},
         strategy: %Direct{},
         publisher: nil,
+        pubsub: nil,
         failure_handler: nil,
         max_retries: @default_max_retries
       ])
@@ -79,11 +89,12 @@ defmodule ExRIM do
     store = Keyword.get(options, :store)
     protocol = Keyword.fetch!(options, :protocol)
     strategy = Keyword.fetch!(options, :strategy)
-    publisher = validate_publisher!(Keyword.fetch!(options, :publisher))
+
+    publisher =
+      configure_publisher!(Keyword.fetch!(options, :publisher), Keyword.fetch!(options, :pubsub))
+
     failure_handler = FailureHandler.validate!(Keyword.fetch!(options, :failure_handler))
     retries = Keyword.fetch!(options, :max_retries)
-
-    validate_store!(store)
 
     protocol_impl = Protocol.impl_for(protocol)
 
@@ -100,7 +111,7 @@ defmodule ExRIM do
     end
 
     %__MODULE__{
-      store: store,
+      store: configure_store!(store),
       protocol: protocol,
       protocol_impl: protocol_impl,
       strategy: strategy,
@@ -278,16 +289,44 @@ defmodule ExRIM do
     end
   end
 
-  defp validate_store!({adapter, options}) when is_atom(adapter) and is_list(options) do
+  defp configure_store!({:ets, owner}) do
+    with {:ok, table} <- ETS.table(owner),
+         ^table <- :ets.info(table, :id) do
+      {ETS, table: table}
+    else
+      {:error, reason} ->
+        raise ArgumentError, "cannot configure ETS store #{inspect(owner)}: #{inspect(reason)}"
+
+      _unavailable ->
+        raise ArgumentError, "expected #{inspect(owner)} to own a live local ETS table"
+    end
+  end
+
+  defp configure_store!({adapter, options} = store) when is_atom(adapter) and is_list(options) do
     unless Keyword.keyword?(options) and Code.ensure_loaded?(adapter) and
              function_exported?(adapter, :load, 2) and
              function_exported?(adapter, :compare_and_swap, 4) do
       raise ArgumentError, "expected :store to be {store_module, keyword_options}"
     end
+
+    store
   end
 
-  defp validate_store!(_store),
+  defp configure_store!(_store),
     do: raise(ArgumentError, "expected :store to be {store_module, keyword_options}")
+
+  defp configure_publisher!(publisher, nil), do: validate_publisher!(publisher)
+
+  defp configure_publisher!(nil, {server, topic})
+       when is_atom(server) and not is_nil(server) and is_binary(topic) do
+    {PhoenixPubSub, server: server, topic: topic}
+  end
+
+  defp configure_publisher!(nil, _pubsub),
+    do: raise(ArgumentError, "expected :pubsub to be {registered_server, binary_topic}")
+
+  defp configure_publisher!(_publisher, _pubsub),
+    do: raise(ArgumentError, "configure either :publisher or :pubsub")
 
   defp validate_publisher!(nil), do: nil
 
